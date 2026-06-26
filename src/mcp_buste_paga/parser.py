@@ -37,10 +37,6 @@ DEFAULT_COL_BOUNDARIES = {
     "comp_x_min": 470,        # Competenze/Ritenute (rightmost)
 }
 
-# Rows to skip (subtotals, informational)
-SKIP_CODICI = {"V01"}  # Previdenziale non arrot. (informational base)
-SUBTOTAL_CODICI = {"900"}  # Totale ritenute sociali
-
 
 def parse_pdf(filepath: str | Path) -> ParsedPayslip:
     """Parse an INAZ payslip PDF and return a structured ParsedPayslip."""

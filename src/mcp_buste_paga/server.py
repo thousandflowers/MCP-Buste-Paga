@@ -23,6 +23,23 @@ from .db import (
     upsert_dipendente,
 )
 from .parser import parse_pdf
+from .verify import verify
+from .db import (
+    SCHEMA_SQL,
+    compare_payslips,
+    correct_payslip_field,
+    delete_payslip,
+    export_csv,
+    get_annual_summary,
+    get_tax_summary,
+    get_tfr_status,
+    list_anomalies,
+    list_employees,
+    list_periods,
+    reset_database,
+    run_query,
+    top_voci,
+)
 
 log = logging.getLogger(__name__)
 
@@ -394,6 +411,20 @@ Search for "{keyword}" across all payslips and summarise the findings:
 """)]
 
 
+def _ingest_one(conn, pdf_path: str) -> str:
+    """Parse and store one PDF. Returns 'ingested' or 'duplicate'; raises on parse error."""
+    fname = os.path.basename(pdf_path)
+    payslip = parse_pdf(pdf_path)
+    azienda_id = upsert_azienda(conn, payslip.header)
+    dipendente_id = upsert_dipendente(conn, payslip.header, azienda_id)
+    busta_id = insert_busta(conn, payslip, dipendente_id, fname)
+    if busta_id is None:
+        return "duplicate"
+    insert_voci(conn, busta_id, payslip.voci)
+    conn.commit()
+    return "ingested"
+
+
 @mcp.tool()
 def ingest_payslips(directory_path: str) -> str:
     """Scan a directory for PDF payslips, parse them, and store in the database.
@@ -415,16 +446,10 @@ def ingest_payslips(directory_path: str) -> str:
     for pdf_path in pdf_files:
         fname = os.path.basename(pdf_path)
         try:
-            payslip = parse_pdf(pdf_path)
-            azienda_id = upsert_azienda(conn, payslip.header)
-            dipendente_id = upsert_dipendente(conn, payslip.header, azienda_id)
-            busta_id = insert_busta(conn, payslip, dipendente_id, fname)
-            if busta_id is None:
+            if _ingest_one(conn, pdf_path) == "duplicate":
                 results["skipped_duplicate"] += 1
             else:
-                insert_voci(conn, busta_id, payslip.voci)
                 results["ingested"] += 1
-                conn.commit()
         except Exception as e:
             results["failed"] += 1
             results["errors"].append(f"{fname}: {e}")
@@ -435,14 +460,17 @@ def ingest_payslips(directory_path: str) -> str:
 
 
 @mcp.tool()
-def get_employee_summary() -> str:
+def get_employee_summary(dipendente_id: int | None = None) -> str:
     """Get employee and company information from the database.
 
     Returns the employee profile (name, fiscal code, hire date, role)
     and company details, plus the number of payslips stored.
+
+    Args:
+        dipendente_id: Employee id (only if several employees stored; see list_employees_tool).
     """
     conn = init_db(DB_PATH)
-    info = get_employee_info(conn)
+    info = get_employee_info(conn, dipendente_id)
     conn.close()
     if not info:
         return _json({"error": "No employee data found. Run ingest_payslips first."})
@@ -450,7 +478,7 @@ def get_employee_summary() -> str:
 
 
 @mcp.tool()
-def get_salary_history_tool(year: int | None = None, limit: int = 12) -> str:
+def get_salary_history_tool(year: int | None = None, limit: int = 12, dipendente_id: int | None = None) -> str:
     """Get salary history ordered by most recent month first.
 
     Args:
@@ -461,13 +489,13 @@ def get_salary_history_tool(year: int | None = None, limit: int = 12) -> str:
     netto_a_pagare, and lordo_anno for each month.
     """
     conn = init_db(DB_PATH)
-    rows = get_salary_history(conn, year, limit)
+    rows = get_salary_history(conn, year, limit, dipendente_id)
     conn.close()
     return _json(rows)
 
 
 @mcp.tool()
-def get_payslip_details_tool(mese: int, anno: int) -> str:
+def get_payslip_details_tool(mese: int, anno: int, dipendente_id: int | None = None) -> str:
     """Get the full details of a specific payslip by month and year.
 
     Args:
@@ -478,7 +506,7 @@ def get_payslip_details_tool(mese: int, anno: int) -> str:
     what was paid or deducted (base pay, overtime, taxes, etc.).
     """
     conn = init_db(DB_PATH)
-    details = get_payslip_details(conn, mese, anno)
+    details = get_payslip_details(conn, mese, anno, dipendente_id)
     conn.close()
     if not details:
         return _json({"error": f"No payslip found for {mese:02d}/{anno}"})
@@ -490,6 +518,7 @@ def search_payslip_items(
     keyword: str,
     start_year: int | None = None,
     end_year: int | None = None,
+    dipendente_id: int | None = None,
 ) -> str:
     """Search payslip line items by description keyword.
 
@@ -504,9 +533,332 @@ def search_payslip_items(
     Returns per-month breakdown and grand totals for competenze and ritenute.
     """
     conn = init_db(DB_PATH)
-    result = search_items(conn, keyword, start_year, end_year)
+    result = search_items(conn, keyword, start_year, end_year, dipendente_id)
     conn.close()
     return _json(result)
+
+
+# ── Tools reachable from tools-only clients (OpenCode, Cline) + local models ──
+# These mirror the @mcp.resource/@mcp.prompt analytical layer, which such
+# clients ignore. Verification math is deterministic (Python), not LLM-side.
+
+
+@mcp.tool()
+def verify_payslip_tool(mese: int, anno: int, dipendente_id: int | None = None) -> str:
+    """Run deterministic validation checks on a payslip (computed in Python, not by the model).
+
+    Checks monthly checksum, INPS rate (150), IRPEF chain, TFR accrual (C27),
+    December conguaglio, and lists figurative/addizionali items. Returns a
+    compact pass/fail verdict with the actual numbers — safe for local models.
+
+    Args:
+        mese: Month number (1-12).
+        anno: Year (e.g. 2026).
+    """
+    conn = init_db(DB_PATH)
+    details = get_payslip_details(conn, mese, anno, dipendente_id)
+    conn.close()
+    if not details:
+        return _json({"error": f"No payslip found for {mese:02d}/{anno}"})
+    return _json(verify(details))
+
+
+@mcp.tool()
+def get_voce_reference(codice: str | None = None) -> str:
+    """Reference table for INAZ payslip voce codes.
+
+    Without an argument, returns the full table. Pass a `codice` (e.g. "150",
+    "I71", "C27") to get just that row — use this to keep context small.
+
+    Args:
+        codice: Optional voce code to look up.
+    """
+    if not codice:
+        return _VOCE_CODES
+    rows = [
+        ln for ln in _VOCE_CODES.splitlines()
+        if ln.lstrip().startswith("|") and ln.split("|")[1].strip() == codice
+    ]
+    return "\n".join(rows) if rows else f"Codice '{codice}' non trovato nella tabella."
+
+
+@mcp.tool()
+def get_interpretation_guide() -> str:
+    """Full guide on how to read and interpret an INAZ payslip.
+
+    Same content as the `buste-paga://interpretation-guide` resource, exposed
+    as a tool so tools-only clients (e.g. OpenCode) and local models can reach it.
+    """
+    return _skill_text()
+
+
+# ── Analysis tools (deterministic aggregations over INAZ data) ────────────────
+
+
+@mcp.tool()
+def get_annual_summary_tool(anno: int) -> str:
+    """Yearly totals: net pay, gross, deductions, average, min/max month.
+
+    Args:
+        anno: Year (e.g. 2025).
+    """
+    conn = init_db(DB_PATH)
+    out = get_annual_summary(conn, anno)
+    conn.close()
+    return _json(out)
+
+
+@mcp.tool()
+def get_tax_summary_tool(anno: int) -> str:
+    """Yearly tax breakdown: IRPEF (net/gross), addizionali, INPS, effective rate.
+
+    Args:
+        anno: Year (e.g. 2025).
+    """
+    conn = init_db(DB_PATH)
+    out = get_tax_summary(conn, anno)
+    conn.close()
+    return _json(out)
+
+
+@mcp.tool()
+def list_anomalies_tool() -> str:
+    """List payslips that failed the parse checksum (is_valid = 0) — likely bad parses."""
+    conn = init_db(DB_PATH)
+    out = list_anomalies(conn)
+    conn.close()
+    return _json(out)
+
+
+@mcp.tool()
+def list_periods_tool() -> str:
+    """List which months/years are stored, plus the missing months per year."""
+    conn = init_db(DB_PATH)
+    out = list_periods(conn)
+    conn.close()
+    return _json(out)
+
+
+@mcp.tool()
+def compare_payslips_tool(mese1: int, anno1: int, mese2: int, anno2: int) -> str:
+    """Raw side-by-side of two payslips' master fields, with B−A delta.
+
+    Args:
+        mese1: First month (1-12).
+        anno1: First year.
+        mese2: Second month (1-12).
+        anno2: Second year.
+    """
+    conn = init_db(DB_PATH)
+    out = compare_payslips(conn, mese1, anno1, mese2, anno2)
+    conn.close()
+    return _json(out)
+
+
+@mcp.tool()
+def top_voci_tool(anno: int, limit: int = 10) -> str:
+    """Largest line items of a year by total competenze.
+
+    Args:
+        anno: Year (e.g. 2025).
+        limit: Max rows to return (default 10).
+    """
+    conn = init_db(DB_PATH)
+    out = top_voci(conn, anno, limit)
+    conn.close()
+    return _json(out)
+
+
+@mcp.tool()
+def get_tfr_status_tool() -> str:
+    """Latest TFR fund balance (from the most recent payslip)."""
+    conn = init_db(DB_PATH)
+    out = get_tfr_status(conn)
+    conn.close()
+    return _json(out)
+
+
+@mcp.tool()
+def export_csv_tool(directory_path: str) -> str:
+    """Export all four tables to CSV files in the given directory.
+
+    Args:
+        directory_path: Output directory (created if missing).
+    """
+    conn = init_db(DB_PATH)
+    out = export_csv(conn, directory_path)
+    conn.close()
+    return _json(out)
+
+
+# ── Destructive tools — require confirm=True ──────────────────────────────────
+
+
+@mcp.tool()
+def delete_payslip_tool(mese: int, anno: int, confirm: bool = False) -> str:
+    """Delete a payslip and all its line items. DESTRUCTIVE.
+
+    Args:
+        mese: Month number (1-12).
+        anno: Year (e.g. 2025).
+        confirm: Must be true to actually delete. If false, nothing is deleted.
+    """
+    if not confirm:
+        return _json({
+            "error": "destructive",
+            "message": f"This permanently deletes the payslip {mese:02d}/{anno} "
+                       "and its line items. Call again with confirm=true to proceed.",
+        })
+    conn = init_db(DB_PATH)
+    n = delete_payslip(conn, mese, anno)
+    conn.close()
+    if n == 0:
+        return _json({"deleted": 0, "message": f"No payslip found for {mese:02d}/{anno}"})
+    return _json({"deleted": n, "message": f"Deleted payslip {mese:02d}/{anno}"})
+
+
+@mcp.tool()
+def reset_database_tool(confirm: bool = False) -> str:
+    """Wipe ALL payslip data (every table). DESTRUCTIVE — irreversible.
+
+    Args:
+        confirm: Must be true to actually wipe. If false, nothing is deleted.
+    """
+    if not confirm:
+        return _json({
+            "error": "destructive",
+            "message": "This permanently deletes ALL stored payslips, employees and "
+                       "companies. Call again with confirm=true to proceed.",
+        })
+    conn = init_db(DB_PATH)
+    out = reset_database(conn)
+    conn.close()
+    return _json(out)
+
+
+# ── Abstract composable command: read-only SQL ───────────────────────────────
+
+
+@mcp.tool()
+def get_schema() -> str:
+    """Return the database schema (CREATE TABLE statements).
+
+    Call this before `query` so you know the tables and columns available.
+    """
+    return SCHEMA_SQL
+
+
+@mcp.tool()
+def query(sql: str, max_rows: int = 200) -> str:
+    """Run a custom read-only SQL query over the payslip database.
+
+    The abstract, composable command: express any analysis — JOINs, GROUP BY,
+    subqueries, CTEs — in a single call, instead of chaining many specific
+    tools. Call get_schema() first to see tables and columns.
+
+    Only a single SELECT/WITH statement is allowed; the connection is read-only,
+    so it can never modify data. Use delete_payslip_tool / reset_database_tool
+    for changes.
+
+    Args:
+        sql: A single SELECT or WITH statement.
+        max_rows: Max rows returned (default 200).
+    """
+    init_db(DB_PATH).close()  # ensure the db file + schema exist
+    try:
+        return _json(run_query(DB_PATH, sql, max_rows))
+    except ValueError as e:
+        return _json({"error": str(e)})
+
+
+@mcp.tool()
+def ingest_file(file_path: str) -> str:
+    """Ingest a single payslip PDF (ingest_payslips scans a whole directory).
+
+    Args:
+        file_path: Path to one .pdf file.
+    """
+    if not os.path.isfile(file_path):
+        return _json({"error": f"Not a file: {file_path}"})
+    conn = init_db(DB_PATH)
+    try:
+        status = _ingest_one(conn, file_path)
+    except Exception as e:
+        conn.close()
+        return _json({"error": str(e), "file": os.path.basename(file_path)})
+    conn.close()
+    return _json({"file": os.path.basename(file_path), "status": status})
+
+
+@mcp.tool()
+def list_employees_tool() -> str:
+    """List all employees stored, with their dipendente_id and payslip counts.
+
+    Use the id with other tools' dipendente_id argument when more than one
+    employee is in the archive.
+    """
+    conn = init_db(DB_PATH)
+    out = list_employees(conn)
+    conn.close()
+    return _json(out)
+
+
+@mcp.tool()
+def verify_year_tool(anno: int, dipendente_id: int | None = None) -> str:
+    """Run the deterministic checks on EVERY payslip of a year, in one call.
+
+    Args:
+        anno: Year (e.g. 2025).
+        dipendente_id: Employee id (only if several employees stored).
+    """
+    conn = init_db(DB_PATH)
+    mesi = [r["mese"] for r in conn.execute(
+        "SELECT DISTINCT mese FROM buste_paga WHERE anno = ? ORDER BY mese", (anno,)).fetchall()]
+    out = []
+    totals = {"pass": 0, "fail": 0, "n/a": 0}
+    for m in mesi:
+        details = get_payslip_details(conn, m, anno, dipendente_id)
+        if not details:
+            continue
+        v = verify(details)
+        for k in totals:
+            totals[k] += v["summary"][k]
+        out.append({"mese": m, "summary": v["summary"],
+                    "failed": [c for c in v["checks"] if c["status"] == "fail"]})
+    conn.close()
+    return _json({"anno": anno, "months": len(out), "totals": totals, "by_month": out})
+
+
+@mcp.tool()
+def correct_payslip_field_tool(
+    mese: int, anno: int, campo: str, valore: float,
+    dipendente_id: int | None = None, confirm: bool = False,
+) -> str:
+    """Overwrite ONE numeric field of a payslip to fix a parse error. DESTRUCTIVE.
+
+    Protected columns (id, dipendente_id, pdf hash/filename) cannot be changed.
+    is_valid is not recomputed — run verify_payslip_tool afterwards.
+
+    Args:
+        mese: Month (1-12).
+        anno: Year.
+        campo: Column to overwrite (e.g. "netto_a_pagare").
+        valore: New numeric value.
+        dipendente_id: Employee id (only if several employees stored).
+        confirm: Must be true to actually write.
+    """
+    if not confirm:
+        return _json({"error": "destructive",
+                      "message": f"Overwrites {campo} of payslip {mese:02d}/{anno}. "
+                                 "Call again with confirm=true to proceed."})
+    conn = init_db(DB_PATH)
+    try:
+        n = correct_payslip_field(conn, mese, anno, campo, valore, dipendente_id)
+    except ValueError as e:
+        conn.close()
+        return _json({"error": str(e)})
+    conn.close()
+    return _json({"updated": n, "campo": campo, "valore": valore, "periodo": f"{mese:02d}/{anno}"})
 
 
 def main():

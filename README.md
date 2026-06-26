@@ -137,6 +137,37 @@ Add to `~/.codeium/windsurf/mcp_config.json`:
 }
 ```
 
+### OpenCode
+
+Add to `opencode.json` (project root) or `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "buste-paga": {
+      "type": "local",
+      "command": [
+        "/full/path/to/uv",
+        "--directory",
+        "/full/path/to/MCP-Buste-Paga",
+        "run",
+        "mcp-buste-paga"
+      ],
+      "enabled": true
+    }
+  }
+}
+```
+
+> **Tools-only clients (OpenCode, Cline, …) and local models:** these clients
+> surface only MCP *tools* — they ignore resources and prompts. So the voce-code
+> reference, the interpretation guide, and the payslip checks are also exposed as
+> tools: `get_voce_reference(codice)`, `get_interpretation_guide()`, and
+> `verify_payslip_tool(mese, anno)`. Verification math runs deterministically in
+> Python, so even a small local model just reads the verdict instead of computing
+> euros itself.
+
 ## Privacy
 
 All payslip data is parsed and stored locally on your machine. No data is sent to external services. The AI client only accesses the data through the MCP tools above.

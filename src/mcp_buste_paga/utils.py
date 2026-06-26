@@ -26,9 +26,7 @@ def parse_italian_number(text: str | None) -> Decimal | None:
     if not s:
         return None
 
-    # Remove thousands separator (dots that are followed by exactly 3 digits
-    # before the next dot or comma or end), then replace comma with dot
-    # Simple approach: remove all dots, replace comma with dot
+    # Strip thousands sep (.), convert decimal comma to dot
     s = s.replace(".", "").replace(",", ".")
 
     try:
